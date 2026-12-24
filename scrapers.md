@@ -5,7 +5,29 @@ title: Source Scrapers
 
 # Source Scrapers
 
-Horizon fetches content from multiple source types. All scrapers inherit from `BaseScraper`, share an async HTTP client, and implement a `fetch(since)` method that returns a list of `ContentItem` objects. Sources are fetched concurrently via `asyncio.gather`.
+Horizon fetches content from multiple source types. Scrapers inherit from `BaseScraper` and implement `fetch(since) -> FetchResult`. HTTP scrapers share an async client; sources are fetched concurrently via `asyncio.gather`.
+
+`FetchResult` contains `items`, named `failures`, and a `successful` request count.
+Its status distinguishes `success`, `empty`, `partial_failure`, and `failure`.
+A successful request with no new items still counts as successful. Missing
+credentials/dependencies and exhausted request failures must be reported rather
+than returned as an empty success. The orchestrator aggregates these results for
+both CLI and MCP, retaining items from healthy sources.
+
+For independent feeds, users, or queries, use
+`await result.collect(label, fetch_items())`; the inner coroutine returns a list
+of `ContentItem` objects and raises on failure. Keep retries and alternate
+endpoints inside that coroutine, so a recovered request counts as successful.
+Consumers that previously used the scraper's return value as a list should now
+read `result.items` and inspect `result.status` / `result.failures`.
+
+Each scraper returns `ContentItem` objects. `content` holds only the item's own
+source text (or `None` when there is none); community comments are stored
+separately in `comments` as `Comment` objects with `text`, optional `author`,
+`score`, `replies`, and `source_type`. Comments are rendered into text only
+when an AI stage builds its prompt. `--- Top Comments ---` and
+`--- From <source> ---` are display headings in rendered prompt text, not part
+of the stored fields.
 
 ## Hacker News
 
@@ -16,7 +38,10 @@ Uses the [Firebase HN API](https://hacker-news.firebaseio.com/v0):
 - `GET /topstories.json` — fetches top story IDs
 - `GET /item/{id}.json` — fetches story/comment details
 
-Stories and their comments are fetched concurrently. For each story, the top 5 comments are included (deleted/dead comments excluded, HTML stripped, truncated at 500 chars).
+Stories and their comments are fetched concurrently. Story text is stored in
+`content`. For each story, the top 5 comments are stored as `Comment` entries
+in `comments` (deleted/dead comments excluded, HTML stripped, truncated at
+500 chars, `source_type` set to `hackernews`).
 
 **Config** (`sources.hackernews`):
 
@@ -24,14 +49,16 @@ Stories and their comments are fetched concurrently. For each story, the top 5 c
 {
   "enabled": true,
   "fetch_top_stories": 30,
-  "min_score": 100
+  "min_score": 100,
+  "category": "tech"
 }
 ```
 
 - `fetch_top_stories` — number of top story IDs to fetch
 - `min_score` — minimum HN points to include a story
+- `category` — optional tag for balanced digest grouping
 
-**Extracted data**: title, URL (falls back to HN discussion URL), author, score, comment count, and top comment text.
+**Extracted data**: title, URL (falls back to HN discussion URL), author, score, comment count, top comment text, and category.
 
 ## GitHub
 
@@ -53,7 +80,8 @@ Two source types are supported:
 {
   "type": "user_events",
   "username": "torvalds",
-  "enabled": true
+  "enabled": true,
+  "category": "oss"
 }
 ```
 
@@ -62,9 +90,12 @@ Two source types are supported:
   "type": "repo_releases",
   "owner": "golang",
   "repo": "go",
-  "enabled": true
+  "enabled": true,
+  "category": "oss"
 }
 ```
+
+- `category` — optional tag for balanced digest grouping; set per source entry
 
 **Authentication**: Set `GITHUB_TOKEN` in your environment for higher rate limits (5000 req/hr vs 60 without).
 
@@ -74,6 +105,14 @@ Two source types are supported:
 
 Fetches any Atom/RSS feed using the `feedparser` library. Tries multiple date fields (`published`, `updated`, `created`) with fallback parsing.
 
+Up to three feeds are processed concurrently. Feeds with the same configured hostname are processed serially, including rate-limit waits, so queued feeds from one host do not occupy the other concurrency slots. A feed waiting to retry keeps its slot while other active feeds continue; if all three are waiting, queued feeds wait too. Results retain configuration order, and a failed feed does not discard successful feeds.
+
+Feed requests identify Horizon through a `User-Agent` header because some publishers
+reject the HTTP client default. This header is scoped to feed requests and does
+not change the shared client or full-article extractor requests. HTTP errors such
+as 403 and 410 remain source failures; retired feed URLs must be updated in the
+source configuration.
+
 **Config** (`sources.rss`, list of entries):
 
 ```json
@@ -81,13 +120,15 @@ Fetches any Atom/RSS feed using the `feedparser` library. Tries multiple date fi
   "name": "Simon Willison",
   "url": "https://simonwillison.net/atom/everything/",
   "enabled": true,
-  "category": "ai-tools"
+  "category": "ai-tools",
+  "content_extractor": "trafilatura"
 }
 ```
 
 - `category` — optional tag for grouping (e.g., `"programming"`, `"microblog"`)
+- `content_extractor` — optional name of an extractor defined in `extractors` config; when set, the full article text replaces the feed-provided excerpt (see [Extractors](extractors.md))
 
-**Extracted data**: title, URL, author, content (from `summary`/`description`/`content` fields), feed name, category, and entry tags.
+**Extracted data**: title, URL, author, content (from `summary`/`description`/`content` fields, or full article text if an extractor is configured), feed name, category, and entry tags.
 
 ## Reddit
 
@@ -99,10 +140,11 @@ Uses public, no-key Reddit endpoints. Subreddit listings and comments prefer `ol
 - `GET https://old.reddit.com/r/{subreddit}/comments/{post_id}/` — post comments
 - `GET /r/{subreddit}/{sort}.json` — subreddit posts fallback
 - `GET /user/{username}/submitted.json` — user submissions
+- `GET https://old.reddit.com/user/{username}/submitted/` — user submissions fallback when JSON is blocked
 - `GET /r/{subreddit}/comments/{post_id}.json` — post comments fallback
 - `GET /r/{subreddit}/{sort}/.rss` — subreddit posts fallback when JSON is blocked
 
-Subreddits and users are fetched concurrently. Comments are sorted by score, limited to the configured count, and exclude moderator-distinguished comments. Self-text is truncated at 1500 chars, comments at 500 chars.
+Subreddits and users are fetched sequentially. Comments are sorted by score, limited to the configured count, and exclude moderator-distinguished comments. Self-text is stored in `content` and truncated at 1500 chars. Each selected comment is stored in `comments` as a `Comment` with author, text, score and `source_type=reddit`, and is truncated at 500 chars. Comments fetched through the RSS fallback use the same structure.
 
 **Config** (`sources.reddit`):
 
@@ -115,26 +157,29 @@ Subreddits and users are fetched concurrently. Comments are sorted by score, lim
       "subreddit": "MachineLearning",
       "sort": "hot",
       "fetch_limit": 25,
-      "min_score": 10
+      "min_score": 10,
+      "category": "ai-ml"
     }
   ],
   "users": [
     {
       "username": "spez",
       "sort": "new",
-      "fetch_limit": 10
+      "fetch_limit": 10,
+      "category": "social"
     }
   ]
 }
 ```
 
-- `sort` — `hot`, `new`, `top`, or `rising` (subreddits); `hot` or `new` (users)
-- `time_filter` — for `top`/`rising` sorts: `hour`, `day`, `week`, `month`, `year`, `all`
+- `sort` — `hot`, `new`, `top`, `rising`, or `controversial` (subreddits); `hot` or `new` (users)
+- `time_filter` — for `top` and `controversial` sorts: `hour`, `day`, `week`, `month`, `year`, `all`
 - `min_score` — minimum post score (subreddits only)
+- `category` — optional tag for balanced digest grouping; set per subreddit or per user entry
 
-**Rate limiting**: Detects HTTP 429 responses on JSON requests, reads the `Retry-After` header, waits, and retries once. Uses browser-like request headers for no-key public access.
+**Rate limiting**: Detects HTTP 429 responses on JSON and RSS requests, reads the `Retry-After` header, waits, and retries once. Uses browser-like request headers for no-key public access.
 
-**Extracted data**: title, URL, author, score, upvote ratio, comment count, subreddit, flair, self-text, and top comments.
+**Extracted data**: title, URL, author, score, upvote ratio, comment count, subreddit, flair, self-text in `content`, typed top comments in `comments`, and category.
 
 ## OpenBB
 
@@ -142,7 +187,7 @@ Subreddits and users are fetched concurrently. Comments are sorted by score, lim
 
 Uses the [OpenBB Platform](https://www.openbb.co/platform) Python SDK via `obb.news.company()` to fetch company news for one or more ticker watchlists.
 
-The scraper imports `openbb` lazily. If the optional dependency is not installed, Horizon logs a warning and skips the source instead of failing the whole run.
+The scraper imports `openbb` lazily. If the optional dependency is not installed, it reports a source failure. Other healthy sources can still produce a digest; the CLI fails when every attempted source fails.
 
 **Config** (`sources.openbb`):
 
@@ -190,12 +235,17 @@ Flow:
 2. Poll `/v2/actor-runs/{run_id}` until status is `SUCCEEDED` or a terminal failure
 3. GET `/v2/datasets/{dataset_id}/items` to retrieve results
 
+Profile timelines use `source_mode: "profiles"`. Keyword discovery and reply expansion reuse `source_mode: "search"` with `search_query`.
+
+When users are configured, a single profile run fetches their timelines together. Each non-empty keyword query starts a separate search run, independently of the configured users. Either path can be used on its own. Results are filtered to the current time window and merged with deduplication by tweet ID across all runs.
+
 **Config** (`sources.twitter`):
 
 ```json
 {
   "enabled": true,
   "users": ["karpathy", "ylecun"],
+  "keywords": ["LLM", "open source"],
   "fetch_limit": 10,
   "fetch_reply_text": false,
   "max_replies_per_tweet": 3,
@@ -207,9 +257,11 @@ Flow:
 ```
 
 - `users` — Twitter screen names to monitor, without the `@` prefix
-- `fetch_limit` — maximum tweets to fetch per run
-- `fetch_reply_text` — when `true`, a second Apify run fetches reply bodies for each important tweet and appends them under `--- Top Comments ---` for AI analysis
-- `max_replies_per_tweet` — maximum reply lines per tweet (sorted by engagement score)
+- `keywords` — independent Apify search queries (`source_mode: "search"`), not filters on the configured users' timelines. Not supported in Playwright mode.
+- `fetch_limit` — in Apify mode, each profile or keyword-search actor run requests up to `max(100, fetch_limit)` tweets. This is not a combined limit: the example above starts three discovery runs with a limit of 100 tweets each, before time filtering and deduplication. Each keyword adds an actor run and associated Apify usage.
+- `category` — optional tag for balanced digest grouping (applies to all tweets from this source)
+- `fetch_reply_text` — when `true`, a second Apify run fetches reply bodies for each important tweet and adds them to that tweet's `comments` as `Comment` entries (`author`, `text`, likes as `score`, reply count as `replies`, `source_type=twitter`). AI prompts render them under `--- Top Comments ---`.
+- `max_replies_per_tweet` — maximum reply comments stored per tweet (sorted by engagement score)
 - `max_tweets_to_expand` — cap on reply expansion runs per pipeline cycle, to control Apify credit usage
 - `reply_min_likes` — minimum likes required for a reply to be included
 - `actor_id` — Apify actor ID (default: `altimis~scweet`)
@@ -217,4 +269,4 @@ Flow:
 
 **Authentication**: Set `APIFY_TOKEN` in your `.env`. Get a token at [console.apify.com](https://console.apify.com/account/integrations).
 
-**Extracted data**: tweet text, URL, author, publish time, likes, retweets, replies, views, and (optionally) reply-thread text appended under `--- Top Comments ---`.
+**Extracted data**: tweet text in `content`, URL, author, publish time, likes, retweets, replies, views, category, and (optionally) typed reply comments in `comments`.
