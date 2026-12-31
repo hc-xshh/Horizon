@@ -125,13 +125,22 @@ message titles, Feishu/Lark collapsible cards, and WeChat delivery notes.
 
 Set `ai.languages` to `["ar"]` for Modern Standard Arabic digests. GitHub Pages
 posts and email summaries are laid out right to left for Arabic (`ar`) and for
-the other right-to-left tags `fa`, `he` and `ur`. Use the bare tag `ar`: a
-region tag such as `ar-SA` gets the right-to-left layout but English labels.
+the other right-to-left tags `fa`, `he` and `ur`. Regional tags such as
+`ar-SA` also use right-to-left layout and inherit Arabic labels.
+When there is no exact locale, an explicit `Arab` or `Hebr` script selects
+right-to-left layout (for example, `pa-Arab`), while `Latn` selects left-to-right.
 
 Fixed interface text (headings, labels, dates, message titles) is built in for
-`en`, `zh`, `ru`, `ar`, and `fr`. Other language tags still get AI-generated content in
-that language, but the fixed interface text falls back to English. Label and
-profile name lookups ignore case and treat `_` and `-` alike. For example,
+`en`, `zh`, `ru`, `ar`, `fr`, `pa` (Punjabi, Gurmukhi), and `si` (Sinhala).
+An exact locale match takes priority. A base
+locale can opt in to sharing its labels with regional variants by setting
+`"inherit_regions": true` alongside `"direction"` in its JSON file. This defaults
+to false. Arabic, French and Russian opt in. Only a two-letter or three-digit
+region qualifies. For example, `fr-CA` inherits French labels, while `ar-Latn`
+and `zh-TW` fall back to English. This affects fixed labels only. AI-generated
+content still follows the requested language.
+
+Label and profile name lookups ignore case and treat `_` and `-` alike. For example,
 `UR_latn` and `ur-Latn` both select Roman Urdu (left to right), distinct from `ur`.
 See [Digest translations](../CONTRIBUTING.md#digest-translations) to add labels.
 
@@ -617,7 +626,7 @@ If Telegram returns a landing page, as it does for public groups, Horizon report
 - `enabled` — enable or disable Telegram fetching globally
 - `channels` — list of public Telegram channels to monitor
 - `channel` — Telegram channel username only, without `@` or the full `https://t.me/` URL
-- `fetch_limit` — maximum number of recent messages to inspect per channel per run (default: `20`)
+- `fetch_limit` — maximum number of recent messages to inspect per channel per run (default: `20`). Telegram shows about 20 messages per page; Horizon requests older pages until it reaches this limit or the start of the collection window.
 - `category` — optional tag for balanced digest grouping (e.g., `"ai-news"`, `"finance"`)
 
 ### Twitter
@@ -1000,7 +1009,7 @@ Email delivery is optional and disabled unless `email.enabled` is `true`. Horizo
 }
 ```
 
-- `enabled`: Turns email subscription handling and daily email delivery on or off.
+- `enabled`: Set `"email": {"enabled": false}` to disable email without configuring servers.
 - `smtp_server` / `smtp_port`: SMTP server used to send emails.
 - `smtp_username`: Optional SMTP login username. If omitted, Horizon uses `email_address`.
 - `imap_enabled`: Turns IMAP subscribe/unsubscribe checks on or off. Set it to `false` for send-only SMTP providers.
@@ -1021,8 +1030,6 @@ Resend SMTP example:
     "smtp_username": "resend",
     "password_env": "RESEND_API_KEY",
     "imap_enabled": false,
-    "imap_server": "",
-    "imap_port": 993,
     "email_address": "noreply@example.com",
     "sender_name": "Horizon Daily"
   }
@@ -1062,12 +1069,12 @@ Webhook notification is optional and disabled unless `webhook.enabled` is `true`
 - `platform`: Optional webhook platform hint. Use `generic` by default, or `feishu` / `lark` to enable platform-specific card rendering, or `wecom` for WeCom (企业微信) group robot webhooks. With `generic`, a JSON response with a `code` other than `0` or `200`, a non-zero `errcode`, or `"ok": false` counts as a failed delivery, even when the HTTP status is 200.
 - `layout`: Controls the message layout. Use `markdown` for templated Markdown delivery, or `collapsible` with `platform: "feishu"` / `"lark"` for a single Feishu Card JSON 2.0 message with each item in a collapsed panel.
 - `fallback_layout`: Reserved fallback layout for unsupported platform/layout combinations. The current safe fallback is `markdown`.
-- `languages`: Optional webhook-only language filter. Use `["zh"]` or `["en"]` to send only selected languages; use `null` or omit it to send all configured `ai.languages`.
+- `languages`: Optional webhook-only language filter. Omit it or use `null` or `[]` to send all configured `ai.languages`. Matching ignores case and treats `_` and `-` alike, so `zh_CN` matches `zh-CN` but neither `zh` nor `zh-TW`.
 - `published_url`: Optional template for the published digest URL, for platforms that can link to a hosted digest (WeCom). Supports `#{date}`, `#{language}` and the date parts `#{year}`, `#{month}`, `#{day}`, e.g. `https://example.github.io/Horizon/#{year}/#{month}/#{day}/summary-#{language}.html`. Omit it when the digest is not hosted; WeCom then attaches the uploaded Markdown file to its card instead.
 - `request_body`: Optional request body. If empty, Horizon sends a `GET` request. If provided, Horizon sends a `POST` request.
 - `headers`: Optional custom headers, one `Key: Value` pair per line.
 
-When `request_body` is a JSON object or array, Horizon renders placeholders and serializes it as JSON. For form templates starting with a field name and `=`, such as `title=#{message_title}&message=#{summary}`, Horizon URL-encodes each substituted value so that `&` and `+` in a headline survive form decoding. Write literal form fields and separators as usual. For other strings, Horizon renders the template directly and detects JSON if the rendered string is valid JSON.
+When `request_body` is a JSON object or array, Horizon renders placeholders and serializes it as JSON. For form templates starting with a field name and `=`, such as `title=#{message_title}&message=#{summary}`, Horizon URL-encodes each substituted value so that `&` and `+` in a headline survive form decoding. Write literal form fields and separators as usual. For JSON written as a string, such as `"{\"text\": \"#{summary}\"}"`, Horizon escapes quotes, backslashes and line breaks in the substituted values. For other strings, Horizon renders the template directly and detects JSON if the rendered string is valid JSON.
 
 ### Delivery Modes And Layouts
 
@@ -1285,7 +1292,7 @@ Tencent's `openclaw-weixin` client protocol. Enable it in your configuration:
 ```
 
 - `enabled`: Defaults to `false`.
-- `languages`: Optional filter; omit it or use `null` to send all `ai.languages`.
+- `languages`: Optional filter. Omit it or use `null` or `[]` to send all `ai.languages`. Matching ignores case and treats `_` and `-` alike, so `zh_CN` matches `zh-CN` but neither `zh` nor `zh-TW`.
 - `chunk_size`: Maximum characters per message, from 1 to 4000 (default: 4000).
   Long briefings are split at paragraph or line boundaries where possible.
 
